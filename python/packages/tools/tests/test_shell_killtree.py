@@ -1,7 +1,9 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import asyncio
+import contextlib
 import os
+import sys
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,9 +18,10 @@ from agent_framework_tools.shell._killtree import (
 
 
 class _FakeAsyncProcess:
-    def __init__(self, *, pid: int = 101, returncode: int | None = None) -> None:
+    def __init__(self, *, pid: int = 101, returncode: int | None = None, stdin: Any = None) -> None:
         self.pid = pid
         self.returncode = returncode
+        self.stdin = stdin
         self.killed = False
 
     async def wait(self) -> int | None:
@@ -212,3 +215,79 @@ async def test_kill_via_psutil_signals_process_group_after_shell_exited(monkeypa
         (77, 0),
         (77, killtree_module.signal.SIGKILL),
     ]
+
+
+def _is_process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("State:"):
+                    return not line.split(":", 1)[1].lstrip().startswith("Z")
+    except OSError:
+        pass
+    return True
+
+
+async def test_shell_session_close_calls_kill_process_tree_after_graceful_exit() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    session = ShellSession(["/bin/sh"])
+    proc = cast(
+        asyncio.subprocess.Process,
+        _FakeAsyncProcess(
+            pid=88,
+            returncode=None,
+            stdin=MagicMock(is_closing=MagicMock(return_value=False), drain=AsyncMock()),
+        ),
+    )
+    session._proc = proc  # pyright: ignore[reportPrivateUsage]
+
+    with patch("agent_framework_tools.shell._session.kill_process_tree", AsyncMock()) as kill_tree:
+        await session.close()
+
+    kill_tree.assert_awaited_once()
+    assert kill_tree.call_args.args == (proc,)
+
+
+async def test_shell_session_close_calls_kill_process_tree_when_shell_already_exited() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    session = ShellSession(["/bin/sh"])
+    proc = cast(asyncio.subprocess.Process, _FakeAsyncProcess(pid=89, returncode=0))
+    session._proc = proc  # pyright: ignore[reportPrivateUsage]
+
+    with patch("agent_framework_tools.shell._session.kill_process_tree", AsyncMock()) as kill_tree:
+        await session.close()
+
+    kill_tree.assert_awaited_once()
+    assert kill_tree.call_args.args == (proc,)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+async def test_shell_session_close_terminates_background_children() -> None:
+    import signal
+
+    from agent_framework_tools.shell._session import ShellSession
+
+    session = ShellSession(["/bin/sh"], workdir="/tmp", env=dict(os.environ))
+    await session.start()
+    bg_pid: int | None = None
+    try:
+        result = await session.run("sleep 300 </dev/null >/dev/null 2>&1 & echo $!", timeout=5.0)
+        bg_pid = int(result.stdout.strip().splitlines()[-1])
+        assert _is_process_alive(bg_pid)
+        await session.close()
+
+        assert not _is_process_alive(bg_pid)
+        bg_pid = None
+    finally:
+        await session.close()
+        if bg_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(bg_pid, signal.SIGKILL)

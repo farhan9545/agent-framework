@@ -285,27 +285,30 @@ class ShellSession:
         async with self._lifecycle_lock:
             proc = self._proc
             self._proc = None
-            if proc is None or proc.returncode is not None:
+            if proc is None:
                 await self._cancel_readers()
                 return
+            grace = _HARD_SHUTDOWN_GRACE if hard else _SHUTDOWN_GRACE
             try:
-                if hard:
-                    await kill_process_tree(proc, grace=_HARD_SHUTDOWN_GRACE)
-                    return
-                if proc.stdin is not None and not proc.stdin.is_closing():
+                if not hard and proc.returncode is None:
+                    if proc.stdin is not None and not proc.stdin.is_closing():
+                        try:
+                            proc.stdin.write(b"exit\n")
+                            await proc.stdin.drain()
+                            proc.stdin.close()
+                        except (ConnectionResetError, BrokenPipeError):
+                            pass
                     try:
-                        proc.stdin.write(b"exit\n")
-                        await proc.stdin.drain()
-                        proc.stdin.close()
-                    except (ConnectionResetError, BrokenPipeError):
+                        await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_GRACE)
+                    except TimeoutError:
                         pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_GRACE)
-                except TimeoutError:
-                    await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
             except Exception:  # nosec B110 - best-effort shutdown; falls through to forced kill in finally
                 pass
             finally:
+                try:
+                    await kill_process_tree(proc, grace=grace)
+                except Exception:  # nosec B110 - best-effort shutdown
+                    pass
                 await self._cancel_readers()
 
     async def _cancel_readers(self) -> None:
